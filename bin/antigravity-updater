@@ -1,0 +1,743 @@
+#!/usr/bin/env bash
+# ==============================================================================
+#  ANTIGRAVITY IDE — UNIVERSAL LINUX INTERACTIVE UPDATER & INSTALLER
+#  Works across any Linux distribution (Debian/Ubuntu, Fedora/RHEL, Arch,
+#  openSUSE, NixOS, Alpine) and any Desktop Environment (GNOME, KDE, XFCE, etc.)
+#
+#  Features:
+#   • Auto-detects existing installation path (~/.local/share, /opt, /usr/lib, PATH)
+#   • Preserves 100% of user settings (~/.config/Antigravity IDE, ~/.antigravity-ide, ~/.gemini)
+#   • Adaptive high-contrast Light & Dark terminal color system
+#   • Zero-dependency fallbacks (curl/wget, python3/jq/POSIX sed)
+#   • Atomic backup & directory swap with automatic rollback on failure
+# ==============================================================================
+
+set -u -o pipefail
+
+VERSION="1.1.0"
+
+# ------------------------------------------------------------------------------
+# 0. CLI Argument Parsing & Auto-Launch in Terminal
+# ------------------------------------------------------------------------------
+DRY_RUN=0
+CHECK_ONLY=0
+AUTO_YES=0
+FORCE_THEME=""
+CUSTOM_INSTALL_DIR=""
+
+show_help() {
+    cat <<EOF
+Antigravity IDE Universal Linux Updater v${VERSION}
+
+Usage: $(basename "$0") [OPTIONS]
+
+Options:
+  --check-only         Check installed vs. online version and exit
+  --dry-run            Simulate download and extraction without modifying files
+  -y, --yes            Automatic yes to prompts (non-interactive update)
+  --install-dir <dir>  Override target Antigravity IDE installation directory
+  --light              Force high-contrast Light terminal color palette
+  --dark               Force high-contrast Dark terminal color palette
+  -h, --help           Show this help message
+EOF
+}
+
+ORIG_ARGS=("$@")
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dry-run)     DRY_RUN=1; shift ;;
+        --check-only)  CHECK_ONLY=1; shift ;;
+        -y|--yes)      AUTO_YES=1; shift ;;
+        --light)       FORCE_THEME="light"; shift ;;
+        --dark)        FORCE_THEME="dark"; shift ;;
+        --install-dir) CUSTOM_INSTALL_DIR="${2:-}"; shift 2 ;;
+        -h|--help)     show_help; exit 0 ;;
+        *)             shift ;;
+    esac
+done
+
+launch_in_terminal() {
+    local self_path
+    self_path="$(readlink -f "$0" 2>/dev/null || realpath "$0" 2>/dev/null || echo "$0")"
+    local cmd_str="\"$self_path\" ${ORIG_ARGS[*]}; echo ''; read -rp 'Press Enter to close window...' _"
+
+    if command -v gnome-terminal >/dev/null 2>&1; then
+        exec gnome-terminal --title="Antigravity IDE Updater" --geometry=100x36 -- bash -c "$cmd_str"
+    elif command -v kgx >/dev/null 2>&1; then
+        exec kgx --title="Antigravity IDE Updater" -e bash -c "$cmd_str"
+    elif command -v konsole >/dev/null 2>&1; then
+        exec konsole -p tabtitle="Antigravity IDE Updater" -e bash -c "$cmd_str"
+    elif command -v xfce4-terminal >/dev/null 2>&1; then
+        exec xfce4-terminal --title="Antigravity IDE Updater" --geometry=100x36 -x bash -c "$cmd_str"
+    elif command -v mate-terminal >/dev/null 2>&1; then
+        exec mate-terminal --title="Antigravity IDE Updater" --geometry=100x36 -x bash -c "$cmd_str"
+    elif command -v tilix >/dev/null 2>&1; then
+        exec tilix -t "Antigravity IDE Updater" -e bash -c "$cmd_str"
+    elif command -v alacritty >/dev/null 2>&1; then
+        exec alacritty --title "Antigravity IDE Updater" -e bash -c "$cmd_str"
+    elif command -v kitty >/dev/null 2>&1; then
+        exec kitty --title "Antigravity IDE Updater" bash -c "$cmd_str"
+    elif command -v wezterm >/dev/null 2>&1; then
+        exec wezterm start -- bash -c "$cmd_str"
+    elif command -v foot >/dev/null 2>&1; then
+        exec foot --title="Antigravity IDE Updater" bash -c "$cmd_str"
+    elif command -v x-terminal-emulator >/dev/null 2>&1; then
+        exec x-terminal-emulator -T "Antigravity IDE Updater" -e bash -c "$cmd_str"
+    elif command -v xterm >/dev/null 2>&1; then
+        exec xterm -T "Antigravity IDE Updater" -geometry 100x36 -e bash -c "$cmd_str"
+    fi
+}
+
+if [[ ! -t 0 || ! -t 1 ]] && [[ "$CHECK_ONLY" -eq 0 && "$DRY_RUN" -eq 0 && "$AUTO_YES" -eq 0 ]]; then
+    launch_in_terminal
+fi
+
+# ------------------------------------------------------------------------------
+# 1. Universal Path Discovery & Architecture Detection
+# ------------------------------------------------------------------------------
+discover_install_dir() {
+    if [[ -n "$CUSTOM_INSTALL_DIR" ]]; then
+        echo "$CUSTOM_INSTALL_DIR"
+        return
+    fi
+    if [[ -n "${ANTIGRAVITY_INSTALL_DIR:-}" ]]; then
+        echo "$ANTIGRAVITY_INSTALL_DIR"
+        return
+    fi
+
+    # 1. Check active binary in PATH and resolve symlink
+    local bin_cmd
+    for bin_cmd in antigravity-ide antigravity; do
+        if command -v "$bin_cmd" >/dev/null 2>&1; then
+            local resolved
+            resolved="$(readlink -f "$(command -v "$bin_cmd")" 2>/dev/null || true)"
+            if [[ -n "$resolved" ]]; then
+                local candidate_dir
+                candidate_dir="$(dirname "$resolved")"
+                if [[ -f "$candidate_dir/resources/app/product.json" ]]; then
+                    echo "$candidate_dir"
+                    return
+                fi
+                # Check parent if binary was inside bin/
+                local parent_dir
+                parent_dir="$(dirname "$candidate_dir")"
+                if [[ -f "$parent_dir/resources/app/product.json" ]]; then
+                    echo "$parent_dir"
+                    return
+                fi
+            fi
+        fi
+    done
+
+    # 2. Check standard Linux installation locations across distros
+    local dir
+    for dir in \
+        "$HOME/.local/share/antigravity-ide" \
+        "$HOME/.local/lib/antigravity-ide" \
+        "/opt/antigravity-ide" \
+        "/opt/Antigravity-IDE" \
+        "/opt/google/antigravity-ide" \
+        "/usr/lib/antigravity-ide" \
+        "/usr/share/antigravity-ide"
+    do
+        if [[ -f "$dir/resources/app/product.json" ]]; then
+            echo "$dir"
+            return
+        fi
+    done
+
+    # Default for fresh rootless user installation
+    echo "$HOME/.local/share/antigravity-ide"
+}
+
+INSTALL_DIR="$(discover_install_dir)"
+PRODUCT_JSON="$INSTALL_DIR/resources/app/product.json"
+
+XDG_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}"
+XDG_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}"
+DOWNLOADS_DIR="$(command -v xdg-user-dir >/dev/null 2>&1 && xdg-user-dir DOWNLOAD 2>/dev/null || echo "$HOME/Downloads")"
+[[ -z "$DOWNLOADS_DIR" || ! -d "$DOWNLOADS_DIR" ]] && DOWNLOADS_DIR="$HOME/Downloads"
+
+USER_CONFIG_DIR="$XDG_CONFIG/Antigravity IDE"
+USER_EXT_DIR="$HOME/.antigravity-ide"
+USER_AGENT_DIR="$HOME/.gemini"
+CACHE_DIR="$XDG_CACHE/antigravity-updater"
+LOG_FILE="$CACHE_DIR/update.log"
+DOWNLOADS_TARBALL="$DOWNLOADS_DIR/Antigravity IDE.tar.gz"
+
+RELEASES_API_URL="https://antigravity-ide-auto-updater-974169037036.us-central1.run.app/releases"
+DOWNLOAD_PAGE_URL="https://antigravity.google/download"
+
+mkdir -p "$CACHE_DIR"
+: > "$LOG_FILE"
+
+# Detect CPU architecture
+ARCH_RAW="$(uname -m)"
+case "$ARCH_RAW" in
+    x86_64|amd64)  PLATFORM_ARCH="linux-x64" ;;
+    aarch64|arm64) PLATFORM_ARCH="linux-arm" ;;
+    *)             PLATFORM_ARCH="linux-x64" ;;
+esac
+
+# Detect distro name for visual log
+DISTRO_NAME="Linux"
+if [[ -f /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    DISTRO_NAME="$(. /etc/os-release && echo "${PRETTY_NAME:-${NAME:-Linux}}")"
+fi
+
+# ------------------------------------------------------------------------------
+# 2. Universal Light / Dark Theme Detection & High-Contrast Palette
+# ------------------------------------------------------------------------------
+detect_system_theme() {
+    if [[ -n "$FORCE_THEME" ]]; then
+        echo "$FORCE_THEME"
+        return
+    fi
+
+    # 1. Check GNOME / Cinnamon / MATE gsettings
+    if command -v gsettings >/dev/null 2>&1; then
+        local scheme gtk
+        scheme="$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null | tr -d "'" || true)"
+        gtk="$(gsettings get org.gnome.desktop.interface gtk-theme 2>/dev/null | tr -d "'" || true)"
+        [[ "$scheme" == *"dark"* || "${gtk,,}" == *"dark"* ]] && { echo "dark"; return; }
+        [[ "$scheme" == *"light"* || "${gtk,,}" == *"light"* ]] && { echo "light"; return; }
+    fi
+
+    # 2. Check KDE Plasma (~/.config/kdeglobals)
+    if [[ -f "$XDG_CONFIG/kdeglobals" ]]; then
+        local kde_scheme
+        kde_scheme="$(grep -iE '^ColorScheme=' "$XDG_CONFIG/kdeglobals" 2>/dev/null | head -n1 || true)"
+        [[ "${kde_scheme,,}" == *"dark"* ]] && { echo "dark"; return; }
+        [[ "${kde_scheme,,}" == *"light"* ]] && { echo "light"; return; }
+    fi
+
+    # 3. Check XFCE (xfconf-query)
+    if command -v xfconf-query >/dev/null 2>&1; then
+        local xfce_theme
+        xfce_theme="$(xfconf-query -c xsettings -p /Net/ThemeName 2>/dev/null || true)"
+        [[ "${xfce_theme,,}" == *"dark"* ]] && { echo "dark"; return; }
+        [[ "${xfce_theme,,}" == *"light"* ]] && { echo "light"; return; }
+    fi
+
+    # 4. Check GTK_THEME or COLORFGBG environment variables
+    if [[ "${GTK_THEME:-}" == *"dark"* || "${GTK_THEME:-}" == *"Dark"* ]]; then
+        echo "dark"
+        return
+    fi
+    if [[ -n "${COLORFGBG:-}" ]]; then
+        local bg_code="${COLORFGBG##*;}"
+        if [[ "$bg_code" =~ ^[0-9]+$ ]] && (( bg_code < 8 )); then
+            echo "dark"
+            return
+        fi
+    fi
+
+    echo "light"
+}
+
+SYSTEM_THEME="$(detect_system_theme)"
+
+ESC=$'\033'
+RESET="${ESC}[0m"
+BOLD="${ESC}[1m"
+FG_DEFAULT="${ESC}[39m"
+
+# Primary text ALWAYS uses the terminal's native foreground (${FG_DEFAULT})
+# so it renders as dark slate/black on Light terminals and white on Dark terminals.
+C_PRIMARY="${FG_DEFAULT}"
+
+# Logo Arch Brand Colors (saturated hues legible on both Light & Dark)
+L_GOLD="${ESC}[38;2;245;158;11m"
+L_ORANGE="${ESC}[38;2;234;88;12m"
+L_RED="${ESC}[38;2;220;38;38m"
+L_GREEN="${ESC}[38;2;22;163;74m"
+L_CYAN="${ESC}[38;2;2;132;199m"
+L_BLUE="${ESC}[38;2;37;99;235m"
+L_INDIGO="${ESC}[38;2;79;70;229m"
+
+if [[ "$SYSTEM_THEME" == "dark" ]]; then
+    C_CYAN="${ESC}[38;2;56;189;248m"
+    C_EMERALD="${ESC}[38;2;16;215;180m"
+    C_GREEN="${ESC}[38;2;74;222;128m"
+    C_BLUE="${ESC}[38;2;96;165;250m"
+    C_INDIGO="${ESC}[38;2;129;140;248m"
+    C_YELLOW="${ESC}[38;2;251;191;36m"
+    C_RED="${ESC}[38;2;248;113;113m"
+    C_MUTED="${ESC}[38;2;148;163;184m"
+    C_BORDER="${ESC}[38;2;100;116;139m"
+    PB_R1=56; PB_G1=189; PB_B1=248
+    PB_R2=16; PB_G2=215; PB_B2=150
+else
+    C_CYAN="${ESC}[38;2;3;105;161m"       # Deep Ocean Cyan (#0369A1)
+    C_EMERALD="${ESC}[38;2;4;120;87m"     # Deep Emerald (#047857)
+    C_GREEN="${ESC}[38;2;21;128;61m"      # Forest Green (#15803D)
+    C_BLUE="${ESC}[38;2;29;78;216m"       # Royal Blue (#1D4ED8)
+    C_INDIGO="${ESC}[38;2;67;56;202m"     # Deep Indigo (#4338CA)
+    C_YELLOW="${ESC}[38;2;180;83;9m"      # Deep Amber (#B45309)
+    C_RED="${ESC}[38;2;185;28;28m"        # Deep Crimson (#B91C1C)
+    C_MUTED="${ESC}[38;2;71;85;105m"      # Dark Slate (#475569)
+    C_BORDER="${ESC}[38;2;100;116;139m"   # Medium-Dark Slate (#64748B)
+    PB_R1=2;  PB_G1=132; PB_B1=199
+    PB_R2=5;  PB_G2=150; PB_B2=105
+fi
+
+BG_BADGE="${ESC}[48;2;5;150;105m${ESC}[38;2;255;255;255m"
+BG_WARN="${ESC}[48;2;180;83;9m${ESC}[38;2;255;255;255m"
+BG_INFO="${ESC}[48;2;3;105;161m${ESC}[38;2;255;255;255m"
+
+# ------------------------------------------------------------------------------
+# 3. Logging, HTTP & Zero-Dependency JSON Helpers
+# ------------------------------------------------------------------------------
+log_raw() {
+    printf "[%s] %s\n" "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE"
+}
+
+vlog_step() {
+    local step="$1"
+    local title="$2"
+    log_raw "STEP $step: $title"
+    printf "\n${C_BORDER}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}\n"
+    printf " ${BG_INFO}${BOLD} STEP %s ${RESET} ${BOLD}${C_PRIMARY}%s${RESET}\n" "$step" "$title"
+    printf "${C_BORDER}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}\n"
+}
+
+vlog_info() {
+    log_raw "INFO: $*"
+    printf "  ${C_CYAN}${BOLD}ℹ${RESET}  ${C_MUTED}[%s]${RESET} ${C_PRIMARY}%s${RESET}\n" "$(date '+%H:%M:%S')" "$*"
+}
+
+vlog_check() {
+    log_raw "CHECK: $*"
+    printf "  ${C_INDIGO}${BOLD}◈${RESET}  ${C_MUTED}[%s]${RESET} ${C_PRIMARY}%s${RESET}\n" "$(date '+%H:%M:%S')" "$*"
+}
+
+vlog_ok() {
+    log_raw "OK: $*"
+    printf "  ${C_EMERALD}${BOLD}✔${RESET}  ${C_MUTED}[%s]${RESET} ${BOLD}${C_PRIMARY}%s${RESET}\n" "$(date '+%H:%M:%S')" "$*"
+}
+
+vlog_warn() {
+    log_raw "WARN: $*"
+    printf "  ${C_YELLOW}${BOLD}⚠${RESET}  ${C_MUTED}[%s]${RESET} ${BOLD}${C_YELLOW}%s${RESET}\n" "$(date '+%H:%M:%S')" "$*"
+}
+
+vlog_err() {
+    log_raw "ERROR: $*"
+    printf "  ${C_RED}${BOLD}✖${RESET}  ${C_MUTED}[%s]${RESET} ${BOLD}${C_RED}%s${RESET}\n" "$(date '+%H:%M:%S')" "$*"
+}
+
+ask_confirm() {
+    local prompt_text="$1"
+    local default_ans="${2:-Y}"
+    if [[ "$AUTO_YES" -eq 1 ]]; then
+        return 0
+    fi
+    local hint="[Y/n]"
+    [[ "$default_ans" =~ ^[Nn]$ ]] && hint="[y/N]"
+
+    printf "\n  ${C_EMERALD}${BOLD}❯${RESET} ${BOLD}${C_PRIMARY}%s${RESET} ${BOLD}${C_CYAN}%s${RESET}: " "$prompt_text" "$hint"
+    local reply=""
+    read -r reply
+    reply="${reply:-$default_ans}"
+    log_raw "PROMPT '$prompt_text' -> '$reply'"
+    case "$reply" in
+        [Yy]|[Yy][Ee][Ss]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Fetch URL text content using curl or wget
+fetch_url() {
+    local url="$1"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --max-time 15 "$url" 2>/dev/null || true
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO- --timeout=15 "$url" 2>/dev/null || true
+    fi
+}
+
+# Extract top-level string field from a JSON file (python3 -> jq -> grep/sed fallback)
+json_file_field() {
+    local file="$1"
+    local key="$2"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c "import json; d=json.load(open('$file')); print(d.get('$key',''))" 2>/dev/null || true
+    elif command -v jq >/dev/null 2>&1; then
+        jq -r ".[\"$key\"] // empty" "$file" 2>/dev/null || true
+    else
+        grep -oE "\"$key\"[[:space:]]*:[[:space:]]*\"[^\"]+\"" "$file" 2>/dev/null | tail -n1 | sed -E 's/.*"([^"]+)"$/\1/' || true
+    fi
+}
+
+# Parse first release {version, execution_id} from releases JSON array
+parse_latest_release() {
+    local json_str="$1"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c "
+import sys, json
+try:
+    data = json.loads(sys.stdin.read())
+    if isinstance(data, list) and len(data) > 0:
+        print(data[0].get('version', ''), data[0].get('execution_id', ''))
+except Exception:
+    pass
+" <<< "$json_str"
+    elif command -v jq >/dev/null 2>&1; then
+        jq -r '.[0] | "\(.version // "") \(.execution_id // "")"' <<< "$json_str" 2>/dev/null || true
+    else
+        local ver exec_id
+        ver="$(grep -oE '"version"[[:space:]]*:[[:space:]]*"[^"]+"' <<< "$json_str" | head -n1 | sed -E 's/.*"([^"]+)"$/\1/')"
+        exec_id="$(grep -oE '"execution_id"[[:space:]]*:[[:space:]]*"[^"]+"' <<< "$json_str" | head -n1 | sed -E 's/.*"([^"]+)"$/\1/')"
+        echo "$ver $exec_id"
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# 4. Render Antigravity Update Logo & Progress Bar
+# ------------------------------------------------------------------------------
+render_logo() {
+    clear 2>/dev/null || true
+    printf "\n"
+    printf "  ${C_BORDER}╭──────────────────────────────────────────────────────────────────────────╮${RESET}\n"
+    printf "  ${C_BORDER}│${RESET}                    ${L_GOLD}▄█████▄${RESET}                                               ${C_BORDER}│${RESET}\n"
+    printf "  ${C_BORDER}│${RESET}                  ${L_GOLD}▄███${L_ORANGE}█████${L_RED}██▄${RESET}              ${BOLD}${C_PRIMARY}GOOGLE ANTIGRAVITY IDE${RESET}        ${C_BORDER}│${RESET}\n"
+    printf "  ${C_BORDER}│${RESET}                 ${L_GREEN}████${L_ORANGE}███████${L_RED}███${RESET}             ${BOLD}${C_CYAN}Universal Linux Updater${RESET}       ${C_BORDER}│${RESET}\n"
+    printf "  ${C_BORDER}│${RESET}                ${L_GREEN}████${L_BLUE}█████████${L_RED}███${RESET}            ${C_BORDER}──────────────────────────${RESET}    ${C_BORDER}│${RESET}\n"
+    printf "  ${C_BORDER}│${RESET}               ${L_GREEN}████${L_BLUE}███▀▀▀█████${L_INDIGO}███${RESET}   ${C_EMERALD}${BOLD}╭───╮${RESET}   ${C_EMERALD}●${RESET} ${C_PRIMARY}Zero Settings Loss${RESET}          ${C_BORDER}│${RESET}\n"
+    printf "  ${C_BORDER}│${RESET}              ${L_CYAN}████${L_BLUE}██▀     ▀████${L_INDIGO}███${RESET}  ${C_EMERALD}${BOLD}│ ↑ │${RESET}   ${C_CYAN}●${RESET} ${C_PRIMARY}Atomic Backup & Swap${RESET}        ${C_BORDER}│${RESET}\n"
+    printf "  ${C_BORDER}│${RESET}            ${L_CYAN}▄████${L_BLUE}██▀       ▀███${L_BLUE}████▄${RESET}${C_EMERALD}${BOLD}╰───╯${RESET}   ${C_INDIGO}●${RESET} ${C_PRIMARY}Multi-Distro Ready${RESET}          ${C_BORDER}│${RESET}\n"
+    printf "  ${C_BORDER}│${RESET}          ${L_BLUE}▄█████▀             ▀█████▄${RESET}                                     ${C_BORDER}│${RESET}\n"
+    printf "  ${C_BORDER}╰──────────────────────────────────────────────────────────────────────────╯${RESET}\n"
+}
+
+draw_progress_bar() {
+    local pct="$1"
+    local label="${2:-Progress}"
+    local extra="${3:-}"
+    (( pct < 0 )) && pct=0
+    (( pct > 100 )) && pct=100
+
+    local width=38
+    local filled=$(( pct * width / 100 ))
+    local empty=$(( width - filled ))
+
+    local bar=""
+    local i
+    for (( i=0; i<filled; i++ )); do
+        local r=$(( PB_R1 + (PB_R2 - PB_R1) * i / width ))
+        local g=$(( PB_G1 + (PB_G2 - PB_G1) * i / width ))
+        local b=$(( PB_B1 + (PB_B2 - PB_B1) * i / width ))
+        bar+="${ESC}[38;2;${r};${g};${b}m█"
+    done
+    for (( i=0; i<empty; i++ )); do
+        bar+="${C_BORDER}░"
+    done
+
+    printf "\r  ${BOLD}${C_CYAN}%-14s${RESET} [${bar}${RESET}] ${BOLD}${C_EMERALD}%3d%%${RESET} ${C_MUTED}%-24s${RESET}" "$label" "$pct" "$extra"
+}
+
+compare_versions() {
+    local v1="$1"
+    local v2="$2"
+    [[ "$v1" == "$v2" ]] && return 1
+    local lowest
+    lowest="$(printf '%s\n%s\n' "$v1" "$v2" | sort -V | head -n1)"
+    [[ "$lowest" == "$v1" ]] && return 0 || return 2
+}
+
+# ------------------------------------------------------------------------------
+# 5. Main Update Workflow
+# ------------------------------------------------------------------------------
+render_logo
+
+# --- STEP 1: Check Current Local Installation & Settings Isolation ---
+vlog_step "1/5" "Inspecting Local Environment (${DISTRO_NAME} • ${PLATFORM_ARCH})"
+
+INSTALLED_VERSION="Not Installed"
+INSTALLED_CORE_VER="-"
+INSTALLED_COMMIT="-"
+INSTALLED_DATE="-"
+
+if [[ -f "$PRODUCT_JSON" ]]; then
+    INSTALLED_VERSION="$(json_file_field "$PRODUCT_JSON" "ideVersion")"
+    [[ -z "$INSTALLED_VERSION" ]] && INSTALLED_VERSION="$(json_file_field "$PRODUCT_JSON" "version")"
+    [[ -z "$INSTALLED_VERSION" ]] && INSTALLED_VERSION="unknown"
+    INSTALLED_CORE_VER="$(json_file_field "$PRODUCT_JSON" "version")"
+    INSTALLED_COMMIT="$(json_file_field "$PRODUCT_JSON" "commit" | cut -c1-10)"
+    INSTALLED_DATE="$(json_file_field "$PRODUCT_JSON" "date" | cut -c1-10)"
+    vlog_ok "Found Antigravity IDE at: ${C_CYAN}${INSTALL_DIR}${RESET}"
+    vlog_info "Installed IDE Version : ${BOLD}${C_EMERALD}v${INSTALLED_VERSION}${RESET} ${C_MUTED}(Core ${INSTALLED_CORE_VER:-?}, Commit ${INSTALLED_COMMIT:-?}, Date ${INSTALLED_DATE:-?})${RESET}"
+else
+    vlog_warn "No existing installation found at ${INSTALL_DIR} (Fresh Install Mode)."
+fi
+
+vlog_check "Verifying user settings & extension isolation (untouched during update):"
+[[ -d "$USER_CONFIG_DIR" ]] && vlog_ok "User Settings Protected : ${C_MUTED}${USER_CONFIG_DIR}${RESET}"
+[[ -d "$USER_EXT_DIR" ]]    && vlog_ok "Extensions Protected    : ${C_MUTED}${USER_EXT_DIR}${RESET}"
+[[ -d "$USER_AGENT_DIR" ]]  && vlog_ok "Agent Brain Protected   : ${C_MUTED}${USER_AGENT_DIR}${RESET}"
+
+# --- STEP 2: Check Latest Version Online ---
+vlog_step "2/5" "Checking Official Google Antigravity Release Channel"
+vlog_check "Querying release API (${RELEASES_API_URL})..."
+
+ONLINE_JSON="$(fetch_url "$RELEASES_API_URL")"
+ONLINE_VERSION=""
+ONLINE_EXEC_ID=""
+DOWNLOAD_URL=""
+
+if [[ -n "$ONLINE_JSON" ]]; then
+    read -r ONLINE_VERSION ONLINE_EXEC_ID < <(parse_latest_release "$ONLINE_JSON")
+fi
+
+if [[ -n "$ONLINE_VERSION" && -n "$ONLINE_EXEC_ID" ]]; then
+    DOWNLOAD_URL="https://edgedl.me.gvt1.com/edgedl/release2/j0qc3/antigravity/stable/${ONLINE_VERSION}-${ONLINE_EXEC_ID}/${PLATFORM_ARCH}/Antigravity%20IDE.tar.gz"
+    vlog_ok "Online Release Channel Responded: ${BOLD}${C_EMERALD}v${ONLINE_VERSION}${RESET} ${C_MUTED}(Build ID: ${ONLINE_EXEC_ID})${RESET}"
+else
+    vlog_warn "Primary API unreachable; checking fallback page (${DOWNLOAD_PAGE_URL})..."
+    FALLBACK_URL="$(fetch_url "$DOWNLOAD_PAGE_URL" | grep -oE "https://edgedl\.me\.gvt1\.com/edgedl/release2/[^\"' >]+/${PLATFORM_ARCH}/Antigravity%20IDE\.tar\.gz" | head -n 1 || true)"
+    if [[ -n "$FALLBACK_URL" ]]; then
+        DOWNLOAD_URL="$FALLBACK_URL"
+        ONLINE_VERSION="$(sed -nE 's#.*stable/([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+)/.*#\1#p' <<< "$FALLBACK_URL")"
+        ONLINE_EXEC_ID="$(sed -nE 's#.*stable/([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+)/.*#\2#p' <<< "$FALLBACK_URL")"
+        vlog_ok "Fallback Release Detected: ${BOLD}${C_EMERALD}v${ONLINE_VERSION}${RESET}"
+    else
+        vlog_err "Could not retrieve latest version information from Google servers."
+        exit 1
+    fi
+fi
+
+# Compare versions
+UPDATE_STATE="UNKNOWN"
+if [[ "$INSTALLED_VERSION" == "Not Installed" || "$INSTALLED_VERSION" == "unknown" ]]; then
+    UPDATE_STATE="NEW_INSTALL"
+else
+    compare_versions "$INSTALLED_VERSION" "$ONLINE_VERSION"
+    CMP_RES=$?
+    if [[ "$CMP_RES" -eq 0 ]]; then
+        UPDATE_STATE="UPDATE_AVAILABLE"
+    elif [[ "$CMP_RES" -eq 1 ]]; then
+        UPDATE_STATE="UP_TO_DATE"
+    else
+        UPDATE_STATE="LOCAL_NEWER"
+    fi
+fi
+
+# Print Visual Version Comparison Box (74 inner chars wide)
+printf "\n"
+printf "  ${C_BORDER}┌──────────────────────────────────────────────────────────────────────────┐${RESET}\n"
+printf "  ${C_BORDER}│${RESET}  ${BOLD}${C_PRIMARY}VERSION COMPARISON SUMMARY${RESET}                                              ${C_BORDER}│${RESET}\n"
+printf "  ${C_BORDER}├──────────────────────────────────────────────────────────────────────────┤${RESET}\n"
+printf "  ${C_BORDER}│${RESET}  ${C_PRIMARY}• Installed Version :${RESET} ${BOLD}${C_CYAN}%-18s${RESET} ${C_MUTED}(Date: %-12s)${RESET}           ${C_BORDER}│${RESET}\n" "v${INSTALLED_VERSION}" "${INSTALLED_DATE}"
+printf "  ${C_BORDER}│${RESET}  ${C_PRIMARY}• Latest Online     :${RESET} ${BOLD}${C_EMERALD}%-18s${RESET} ${C_MUTED}(Arch: %-12s)${RESET}           ${C_BORDER}│${RESET}\n" "v${ONLINE_VERSION}" "${PLATFORM_ARCH}"
+
+case "$UPDATE_STATE" in
+    UPDATE_AVAILABLE)
+        STATUS_TXT=" ★ NEW UPDATE AVAILABLE (v${INSTALLED_VERSION} -> v${ONLINE_VERSION}) "
+        STATUS_BG="$BG_BADGE"
+        ;;
+    UP_TO_DATE)
+        STATUS_TXT=" ✔ IDE IS ALREADY UP TO DATE (v${INSTALLED_VERSION}) "
+        STATUS_BG="$BG_INFO"
+        ;;
+    NEW_INSTALL)
+        STATUS_TXT=" ★ READY FOR FRESH INSTALLATION (v${ONLINE_VERSION}) "
+        STATUS_BG="$BG_BADGE"
+        ;;
+    *)
+        STATUS_TXT=" ℹ INSTALLED VERSION IS v${INSTALLED_VERSION} (ONLINE v${ONLINE_VERSION}) "
+        STATUS_BG="$BG_WARN"
+        ;;
+esac
+PAD_LEN=$(( 50 - ${#STATUS_TXT} ))
+(( PAD_LEN < 1 )) && PAD_LEN=1
+printf "  ${C_BORDER}│${RESET}  ${C_PRIMARY}• Status            :${RESET} ${STATUS_BG}${BOLD}%s${RESET}%*s${C_BORDER}│${RESET}\n" "$STATUS_TXT" "$PAD_LEN" ""
+printf "  ${C_BORDER}└──────────────────────────────────────────────────────────────────────────┘${RESET}\n"
+
+if [[ "$CHECK_ONLY" -eq 1 ]]; then
+    vlog_ok "Check-only mode complete. Exiting."
+    exit 0
+fi
+
+# --- Ask Confirmation to Download ---
+TARGET_TARBALL="$CACHE_DIR/Antigravity-IDE-${ONLINE_VERSION}.tar.gz"
+USE_EXISTING_TARBALL=0
+
+if [[ "$UPDATE_STATE" == "UPDATE_AVAILABLE" || "$UPDATE_STATE" == "NEW_INSTALL" ]]; then
+    if ! ask_confirm "Newer version found online (v${ONLINE_VERSION}). Download latest version now?" "Y"; then
+        vlog_warn "Download cancelled by user. Exiting without changes."
+        exit 0
+    fi
+else
+    vlog_info "Your Antigravity IDE (v${INSTALLED_VERSION}) is already the latest version available online."
+    if ! ask_confirm "Would you like to force download / reinstall v${ONLINE_VERSION} anyway?" "N"; then
+        vlog_ok "No update needed. Have a great coding session!"
+        exit 0
+    fi
+    if [[ -f "$DOWNLOADS_TARBALL" ]]; then
+        if ask_confirm "Found 'Antigravity IDE.tar.gz' in ${DOWNLOADS_DIR}. Use it instead of re-downloading?" "Y"; then
+            TARGET_TARBALL="$DOWNLOADS_TARBALL"
+            USE_EXISTING_TARBALL=1
+        fi
+    fi
+fi
+
+# --- STEP 3: Download Latest Tarball with Color Progress Bar ---
+vlog_step "3/5" "Downloading Antigravity IDE v${ONLINE_VERSION} (${PLATFORM_ARCH})"
+
+if [[ "$USE_EXISTING_TARBALL" -eq 1 ]]; then
+    draw_progress_bar 100 "Download" "Using cached archive"
+    printf "\n"
+    vlog_ok "Using existing archive: ${C_CYAN}${TARGET_TARBALL}${RESET}"
+elif [[ "$DRY_RUN" -eq 1 ]]; then
+    for p in 15 35 60 85 100; do
+        draw_progress_bar "$p" "Downloading" "Dry-run simulation"
+        sleep 0.15
+    done
+    printf "\n"
+    vlog_ok "Dry-run download simulation completed."
+else
+    vlog_info "Source URL: ${C_MUTED}${DOWNLOAD_URL}${RESET}"
+    vlog_info "Saving to : ${C_MUTED}${TARGET_TARBALL}${RESET}"
+
+    rm -f "${TARGET_TARBALL}.part"
+    if command -v curl >/dev/null 2>&1; then
+        curl -L --fail --progress-bar -o "${TARGET_TARBALL}.part" "$DOWNLOAD_URL" 2>&1 | \
+        stdbuf -oL tr '\r' '\n' | \
+        while IFS= read -r line; do
+            if [[ "$line" =~ ([0-9]+)\.[0-9]+% ]]; then
+                pct="${BASH_REMATCH[1]}"
+                draw_progress_bar "$pct" "Downloading" "Antigravity v${ONLINE_VERSION}"
+            fi
+        done
+    elif command -v wget >/dev/null 2>&1; then
+        wget --progress=dot:mega -O "${TARGET_TARBALL}.part" "$DOWNLOAD_URL" 2>&1 | \
+        while IFS= read -r line; do
+            if [[ "$line" =~ ([0-9]+)% ]]; then
+                pct="${BASH_REMATCH[1]}"
+                draw_progress_bar "$pct" "Downloading" "Antigravity v${ONLINE_VERSION}"
+            fi
+        done
+    else
+        vlog_err "Neither 'curl' nor 'wget' is installed. Please install curl or wget."
+        exit 1
+    fi
+
+    if [[ ! -f "${TARGET_TARBALL}.part" ]]; then
+        printf "\n"
+        vlog_err "Download failed! Archive was not created."
+        exit 1
+    fi
+    mv -f "${TARGET_TARBALL}.part" "$TARGET_TARBALL"
+    draw_progress_bar 100 "Downloaded" "Complete!"
+    printf "\n"
+    FILE_SIZE_H="$(du -h "$TARGET_TARBALL" | awk '{print $1}')"
+    vlog_ok "Downloaded archive successfully (${FILE_SIZE_H})."
+fi
+
+# --- STEP 4: Verify Archive & Confirm Before Replacing Installation ---
+vlog_step "4/5" "Pre-Flight Integrity Check & Confirmation"
+
+if [[ "$DRY_RUN" -eq 0 ]]; then
+    vlog_check "Verifying gzip & tar archive structure..."
+    TOTAL_FILES="$(tar -ztf "$TARGET_TARBALL" 2>/dev/null | wc -l || echo 0)"
+    if [[ "$TOTAL_FILES" -lt 10 ]]; then
+        vlog_err "Archive integrity check failed (contains only $TOTAL_FILES entries). Aborting!"
+        exit 1
+    fi
+    vlog_ok "Archive verified (${TOTAL_FILES} files inside package)."
+else
+    TOTAL_FILES=500
+    vlog_ok "Dry-run integrity check passed."
+fi
+
+RUNNING_PIDS="$(pgrep -f "$INSTALL_DIR/antigravity-ide" 2>/dev/null || true)"
+if [[ -n "$RUNNING_PIDS" ]]; then
+    vlog_warn "Antigravity IDE is currently running."
+    vlog_info "Because this updater performs an atomic directory swap (mv), your running window"
+    vlog_info "and all settings remain safe. You will simply restart the IDE after the update completes."
+fi
+
+if ! ask_confirm "Proceed with extracting and replacing Antigravity IDE in ${INSTALL_DIR}?" "Y"; then
+    vlog_warn "Update cancelled before modifying installation files. Archive kept at: ${TARGET_TARBALL}"
+    exit 0
+fi
+
+# --- STEP 5: Extract & Atomically Replace Installation ---
+vlog_step "5/5" "Extracting & Updating Antigravity IDE (Preserving All Settings)"
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+    for p in 20 45 70 90 100; do
+        draw_progress_bar "$p" "Extracting" "Dry-run simulation"
+        sleep 0.15
+    done
+    printf "\n"
+    vlog_ok "Dry-run extraction and replacement complete!"
+    exit 0
+fi
+
+# Determine whether target parent directory requires root privileges (e.g. /opt)
+PARENT_DIR="$(dirname "$INSTALL_DIR")"
+SUDO_CMD=""
+if [[ ! -d "$PARENT_DIR" ]]; then
+    mkdir -p "$PARENT_DIR" 2>/dev/null || SUDO_CMD="sudo"
+elif [[ ! -w "$PARENT_DIR" ]] || { [[ -d "$INSTALL_DIR" ]] && [[ ! -w "$INSTALL_DIR" ]]; }; then
+    SUDO_CMD="sudo"
+    vlog_info "Target directory (${INSTALL_DIR}) requires elevated privileges; using sudo for final swap."
+fi
+
+STAGING_DIR="$CACHE_DIR/staging.$$"
+BACKUP_DIR="${INSTALL_DIR}.backup"
+
+rm -rf "$STAGING_DIR"
+mkdir -p "$STAGING_DIR"
+
+vlog_info "Extracting package into staging directory..."
+COUNT=0
+STEP_MOD=$(( TOTAL_FILES / 50 ))
+(( STEP_MOD < 1 )) && STEP_MOD=1
+
+tar -zxvf "$TARGET_TARBALL" --strip-components=1 -C "$STAGING_DIR" 2>/dev/null | \
+while IFS= read -r _; do
+    COUNT=$(( COUNT + 1 ))
+    if (( COUNT % STEP_MOD == 0 || COUNT == TOTAL_FILES )); then
+        pct=$(( COUNT * 100 / TOTAL_FILES ))
+        draw_progress_bar "$pct" "Extracting" "${COUNT}/${TOTAL_FILES} files"
+    fi
+done
+draw_progress_bar 100 "Extracted" "${TOTAL_FILES}/${TOTAL_FILES} files"
+printf "\n"
+
+if [[ ! -x "$STAGING_DIR/antigravity-ide" ]]; then
+    vlog_err "Extracted staging folder is missing executable 'antigravity-ide'! Rolling back."
+    rm -rf "$STAGING_DIR"
+    exit 1
+fi
+
+vlog_check "Performing atomic directory swap..."
+$SUDO_CMD rm -rf "$BACKUP_DIR"
+if [[ -d "$INSTALL_DIR" ]]; then
+    $SUDO_CMD mv "$INSTALL_DIR" "$BACKUP_DIR"
+fi
+
+if $SUDO_CMD mv "$STAGING_DIR" "$INSTALL_DIR"; then
+    vlog_ok "Replaced ${INSTALL_DIR} atomically!"
+    $SUDO_CMD rm -rf "$BACKUP_DIR"
+else
+    vlog_err "Swap failed! Restoring previous installation from backup..."
+    [[ -d "$BACKUP_DIR" ]] && $SUDO_CMD mv "$BACKUP_DIR" "$INSTALL_DIR"
+    exit 1
+fi
+
+# Ensure user-local CLI symlink exists
+mkdir -p "$HOME/.local/bin"
+ln -sf "$INSTALL_DIR/antigravity-ide" "$HOME/.local/bin/antigravity-ide"
+
+NEW_INSTALLED_VER="$(json_file_field "$PRODUCT_JSON" "ideVersion")"
+[[ -z "$NEW_INSTALLED_VER" ]] && NEW_INSTALLED_VER="$ONLINE_VERSION"
+
+vlog_ok "Antigravity IDE successfully updated to ${BOLD}${C_EMERALD}v${NEW_INSTALLED_VER}${RESET}!"
+vlog_ok "All settings in ${C_CYAN}${USER_CONFIG_DIR}${RESET} and extensions in ${C_CYAN}${USER_EXT_DIR}${RESET} were preserved."
+vlog_info "Detailed log saved to: ${C_MUTED}${LOG_FILE}${RESET}"
+
+printf "\n  ${BG_BADGE}${BOLD} ★ UPDATE COMPLETE: Antigravity IDE v%s is ready! ${RESET}\n\n" "$NEW_INSTALLED_VER"

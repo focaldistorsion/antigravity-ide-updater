@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#14161b"/>
+      <stop offset="100%" stop-color="#0d0e12"/>
+    </linearGradient>
+    <linearGradient id="archGrad" x1="25%" y1="10%" x2="75%" y2="90%">
+      <stop offset="0%" stop-color="#fbbc04"/>
+      <stop offset="22%" stop-color="#ea4335"/>
+      <stop offset="50%" stop-color="#34a853"/>
+      <stop offset="80%" stop-color="#4285f4"/>
+      <stop offset="100%" stop-color="#60a5fa"/>
+    </linearGradient>
+    <linearGradient id="badgeGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#10d7b4"/>
+      <stop offset="100%" stop-color="#2582f6"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="488" height="488" rx="112" fill="url(#bgGrad)" stroke="#38bdf8" stroke-width="4" stroke-opacity="0.7"/>
+  <!-- Subtle background grid -->
+  <g stroke="#22252d" stroke-width="2" opacity="0.65">
+    <line x1="96" y1="16" x2="96" y2="496"/>
+    <line x1="176" y1="16" x2="176" y2="496"/>
+    <line x1="256" y1="16" x2="256" y2="496"/>
+    <line x1="336" y1="16" x2="336" y2="496"/>
+    <line x1="416" y1="16" x2="416" y2="496"/>
+    <line x1="16" y1="96" x2="496" y2="96"/>
+    <line x1="16" y1="176" x2="496" y2="176"/>
+    <line x1="16" y1="256" x2="496" y2="256"/>
+    <line x1="16" y1="336" x2="496" y2="336"/>
+    <line x1="16" y1="416" x2="496" y2="416"/>
+  </g>
+  <!-- Antigravity Arch -->
+  <path d="M 80 420 C 125 360, 155 210, 190 130 C 218 65, 294 65, 322 130 C 357 210, 387 360, 432 420 C 446 438, 412 454, 392 430 C 345 375, 318 270, 256 270 C 194 270, 167 375, 120 430 C 100 454, 66 438, 80 420 Z" fill="url(#archGrad)"/>
+  <!-- Update Badge -->
+  <circle cx="389" cy="389" r="108" fill="#121316"/>
+  <circle cx="389" cy="389" r="95" fill="url(#badgeGrad)" stroke="#ffffff" stroke-width="3" stroke-opacity="0.35"/>
+  <!-- Sync Arcs -->
+  <path d="M 332 365 A 62 62 0 0 1 440 355" fill="none" stroke="#ffffff" stroke-width="14" stroke-linecap="round"/>
+  <path d="M 446 413 A 62 62 0 0 1 338 423" fill="none" stroke="#ffffff" stroke-width="14" stroke-linecap="round"/>
+  <!-- Upward Update Arrow -->
+  <path d="M 389 348 L 355 386 H 377 V 426 C 377 432, 401 432, 401 426 V 386 H 423 Z" fill="#ffffff"/>
+</svg>
+
